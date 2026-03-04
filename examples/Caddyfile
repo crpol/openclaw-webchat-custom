@@ -1,0 +1,12 @@
+# OpenClaw WebChat Custom — Caddy configuration
+#
+# Append this block inside your existing site block.
+# For example, inside: openclaw.example.com { ... }
+#
+# Requires: Caddy 2.x with file_server module (included by default).
+
+handle /webchat* {
+	uri strip_prefix /webchat
+	root * /var/www/webchat-custom
+	file_server
+}
