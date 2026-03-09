@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>CRP AI Assistant</title>
+    <link rel="icon" type="image/x-icon" href="favicon.ico">
+    <link rel="apple-touch-icon" href="apple-touch-icon.png">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css">
+    <style>
+        *,*::before,*::after{margin:0;padding:0;box-sizing:border-box}
+        :root,[data-theme="dark"]{
+            --bg-primary:#060b14;--bg-secondary:#0d1520;--bg-tertiary:#131d2e;--bg-input:#101b2b;
+            --crp-blue:#1b4ea0;--crp-blue-light:#2d6fd6;--crp-blue-glow:rgba(45,111,214,0.15);--crp-blue-bright:#4a90e2;
+            --accent:#3b82f6;--accent-dim:#2563eb;--accent-glow:rgba(59,130,246,0.12);
+            --text-primary:#e8ecf2;--text-secondary:#8b9bb8;--text-muted:#556680;
+            --border:rgba(59,130,246,0.12);--msg-ai:#111c2e;--msg-user:linear-gradient(135deg,#1a3a6b,#1e4a8a);
+            --success:#34d399;--error:#f87171;
+        }
+        [data-theme="light"]{
+            --bg-primary:#f0f4f8;--bg-secondary:#ffffff;--bg-tertiary:#e8edf2;--bg-input:#ffffff;
+            --text-primary:#1a2332;--text-secondary:#4a5568;--text-muted:#8b9bb8;
+            --border:rgba(27,78,160,0.12);--msg-ai:#f0f4fa;--msg-user:linear-gradient(135deg,#2563eb,#3b82f6);
+            --accent-glow:rgba(59,130,246,0.08);
+        }
+        body{font-family:'Outfit',sans-serif;background:var(--bg-primary);color:var(--text-primary);height:100vh;display:flex;flex-direction:column;overflow:hidden}
+
+        /* Header */
+        .header{display:flex;align-items:center;justify-content:space-between;padding:14px 24px;background:linear-gradient(180deg,var(--bg-secondary) 0%,rgba(13,21,32,0.95) 100%);border-bottom:1px solid var(--border);flex-shrink:0;backdrop-filter:blur(12px)}
+        .header-left{display:flex;align-items:center;gap:14px}
+        .logo-img{width:40px;height:40px;border-radius:10px;object-fit:cover;box-shadow:0 2px 12px rgba(27,78,160,0.3)}
+        .header-title h1{font-size:17px;font-weight:600;letter-spacing:-0.2px;color:var(--text-primary)}
+        .header-subtitle{font-size:10px;color:var(--text-muted);font-weight:400;letter-spacing:1.2px;text-transform:uppercase;margin-top:1px}
+        .header-right{display:flex;align-items:center;gap:10px}
+        .status-badge{display:flex;align-items:center;gap:6px;padding:5px 12px;border-radius:20px;font-size:11px;font-weight:500;border:1px solid var(--border);background:rgba(6,11,20,0.6);color:var(--text-secondary)}
+        #status-dot{width:7px;height:7px;border-radius:50%;background:var(--text-muted);transition:all 0.3s}
+        #status-dot.status-connected{background:var(--success);box-shadow:0 0 10px rgba(52,211,153,0.5);animation:pulse 2s infinite}
+        #status-dot.status-connecting{background:#fbbf24;box-shadow:0 0 8px rgba(251,191,36,0.3);animation:pulse 1s infinite}
+        #status-dot.status-error{background:var(--error);box-shadow:0 0 8px rgba(248,113,113,0.3)}
+        @keyframes pulse{0%,100%{opacity:1}50%{opacity:0.4}}
+        .header-btn{background:none;border:1px solid var(--border);border-radius:8px;width:34px;height:34px;display:flex;align-items:center;justify-content:center;cursor:pointer;font-size:16px;color:var(--text-secondary);transition:all 0.2s}
+        .header-btn:hover{border-color:var(--accent);color:var(--accent);background:var(--accent-glow)}
+        .logout-btn{font-size:12px;padding:5px 10px;width:auto;border-radius:8px;gap:4px;color:var(--text-muted)}
+        .logout-btn:hover{border-color:var(--error);color:var(--error);background:rgba(248,113,113,0.08)}
+
+        /* Chat container */
+        .chat-container{flex:1;display:flex;flex-direction:column;overflow:hidden;position:relative}
+        .chat-container::before{content:'';position:absolute;inset:0;background:radial-gradient(ellipse at 50% 0%,rgba(27,78,160,0.06) 0%,transparent 60%);pointer-events:none;z-index:0}
+
+        /* Messages */
+        #chat-messages{flex:1;overflow-y:auto;padding:24px;position:relative;z-index:1;display:flex;flex-direction:column;gap:14px;scroll-behavior:smooth}
+        #chat-messages::-webkit-scrollbar{width:5px}
+        #chat-messages::-webkit-scrollbar-track{background:transparent}
+        #chat-messages::-webkit-scrollbar-thumb{background:rgba(59,130,246,0.2);border-radius:3px}
+
+        /* Welcome card */
+        .welcome-card{text-align:center;padding:60px 24px 48px;max-width:520px;margin:auto}
+        .welcome-logo{width:72px;height:72px;border-radius:18px;margin:0 auto 24px;box-shadow:0 8px 40px rgba(27,78,160,0.25),0 0 0 1px rgba(59,130,246,0.1);overflow:hidden}
+        .welcome-logo img{width:100%;height:100%;object-fit:cover}
+        .welcome-card h2{font-size:24px;font-weight:600;margin-bottom:8px;letter-spacing:-0.3px}
+        .welcome-card p{color:var(--text-secondary);font-size:14px;line-height:1.7;margin-bottom:28px;max-width:420px;margin-left:auto;margin-right:auto}
+        .welcome-chips{display:flex;flex-wrap:wrap;gap:8px;justify-content:center}
+        .chip{padding:9px 18px;border-radius:24px;border:1px solid var(--border);background:rgba(59,130,246,0.04);color:var(--text-secondary);font-size:13px;font-weight:400;cursor:pointer;transition:all 0.25s}
+        .chip:hover{border-color:var(--accent);color:var(--accent);background:var(--accent-glow);transform:translateY(-1px);box-shadow:0 4px 16px rgba(59,130,246,0.12)}
+
+        /* Messages */
+        .message{display:flex;gap:10px;max-width:78%;animation:msgIn 0.35s cubic-bezier(0.22,1,0.36,1)}
+        @keyframes msgIn{from{opacity:0;transform:translateY(12px)}to{opacity:1;transform:translateY(0)}}
+        .message-user{align-self:flex-end;flex-direction:row-reverse}
+        .message::before{content:'';width:30px;height:30px;border-radius:9px;flex-shrink:0;display:block}
+        .message-assistant::before{background:linear-gradient(135deg,var(--crp-blue),var(--crp-blue-light));background-image:url('crp-icon.png');background-size:cover;box-shadow:0 2px 8px rgba(27,78,160,0.3)}
+        .message-user::before{background:linear-gradient(135deg,#2a4a7a,#3b6ab0);content:'👤';display:flex;align-items:center;justify-content:center;font-size:14px}
+        .message-content{padding:11px 16px;border-radius:16px;font-size:14px;line-height:1.65;word-break:break-word}
+        .message-assistant .message-content{background:var(--msg-ai);border:1px solid var(--border);border-top-left-radius:4px}
+        .message-user .message-content{background:var(--msg-user);border:1px solid rgba(59,130,246,0.15);border-top-right-radius:4px;color:#e8ecf2}
+        .message-time{font-size:10px;color:var(--text-muted);margin-top:3px;padding:0 4px}
+        .message-user .message-time{text-align:right}
+        .message-image{max-width:280px;max-height:280px;border-radius:12px;margin-top:8px;border:1px solid var(--border)}
+
+        /* Streaming cursor */
+        .message.streaming .message-content::after{content:'▊';animation:blink 0.8s step-end infinite;color:var(--accent);margin-left:2px}
+        @keyframes blink{50%{opacity:0}}
+        .message-aborted .message-content{opacity:0.5;font-style:italic}
+        .message-error .message-content{border-color:var(--error);color:var(--error)}
+
+        /* Code blocks */
+        .message-content pre{background:var(--bg-primary);border:1px solid var(--border);border-radius:8px;padding:12px 14px;margin:8px 0;overflow-x:auto;font-family:'JetBrains Mono',monospace;font-size:12px;line-height:1.6}
+        .message-content code{font-family:'JetBrains Mono',monospace;font-size:12px;background:rgba(59,130,246,0.08);padding:2px 6px;border-radius:4px}
+        .message-content pre code{background:none;padding:0}
+
+        /* Links in messages */
+        .message-content a{color:#7cacf8;text-decoration:underline;text-decoration-color:rgba(124,172,248,0.35);text-underline-offset:2px;transition:all 0.2s;word-break:break-all}
+        .message-content a:hover{color:#a5c8ff;text-decoration-color:rgba(165,200,255,0.6)}
+        .message-content a:visited{color:#a78bfa}
+        .message-user .message-content a{color:#c4dcff;text-decoration-color:rgba(196,220,255,0.4)}
+        .message-user .message-content a:hover{color:#e0edff}
+        [data-theme="light"] .message-content a{color:#2563eb;text-decoration-color:rgba(37,99,235,0.3)}
+        [data-theme="light"] .message-content a:hover{color:#1d4ed8}
+        [data-theme="light"] .message-content a:visited{color:#7c3aed}
+
+        /* Typing indicator */
+        #typing-indicator{display:none;align-self:flex-start;padding:12px 18px;background:var(--msg-ai);border:1px solid var(--border);border-radius:16px;border-top-left-radius:4px;margin-left:40px}
+        #typing-indicator.visible{display:flex;gap:5px;align-items:center}
+        .typing-dot{width:5px;height:5px;border-radius:50%;background:var(--crp-blue-bright);opacity:0.6;animation:typingBounce 1.4s infinite}
+        .typing-dot:nth-child(2){animation-delay:0.15s}
+        .typing-dot:nth-child(3){animation-delay:0.3s}
+        @keyframes typingBounce{0%,60%,100%{transform:translateY(0);opacity:0.4}30%{transform:translateY(-5px);opacity:1}}
+
+        /* Input area */
+        .input-area{padding:14px 24px 22px;border-top:1px solid var(--border);background:linear-gradient(0deg,var(--bg-secondary) 0%,rgba(13,21,32,0.95) 100%);flex-shrink:0;backdrop-filter:blur(12px)}
+        .input-wrapper{display:flex;align-items:center;gap:10px;max-width:760px;margin:0 auto}
+        .attach-btn{background:none;border:none;color:var(--text-muted);cursor:pointer;padding:8px;border-radius:10px;transition:all 0.2s;flex-shrink:0}
+        .attach-btn:hover{color:var(--accent);background:var(--accent-glow)}
+        .attach-btn svg{width:22px;height:22px}
+        .input-box{flex:1;display:flex;align-items:center;background:var(--bg-input);border:1px solid var(--border);border-radius:14px;padding:3px 14px;transition:all 0.25s}
+        .input-box:focus-within{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-glow)}
+        #message-input{flex:1;background:transparent;border:none;outline:none;color:var(--text-primary);font-family:'Outfit',sans-serif;font-size:14px;padding:10px 0;line-height:1.5}
+        #message-input::placeholder{color:var(--text-muted)}
+        #message-input:disabled{opacity:0.4;cursor:not-allowed}
+        #send-button{background:linear-gradient(135deg,var(--accent),var(--accent-dim));border:none;border-radius:12px;width:42px;height:42px;display:flex;align-items:center;justify-content:center;cursor:pointer;transition:all 0.2s;flex-shrink:0}
+        #send-button:hover{transform:scale(1.06);box-shadow:0 4px 16px rgba(59,130,246,0.3)}
+        #send-button:active{transform:scale(0.97)}
+        #send-button:disabled{opacity:0.3;cursor:not-allowed;transform:none;box-shadow:none}
+        #send-button svg{width:18px;height:18px;fill:white}
+
+        /* Image preview */
+        #preview-container{display:none;padding:8px 24px 0;max-width:760px;margin:0 auto}
+        #preview-container.visible{display:flex;align-items:center;gap:10px}
+        #image-preview{width:60px;height:60px;object-fit:cover;border-radius:8px;border:1px solid var(--border)}
+        #clear-preview{background:none;border:none;color:var(--error);cursor:pointer;font-size:18px;padding:4px}
+
+        /* Footer */
+        .footer-note{text-align:center;margin-top:12px;font-size:10px;color:var(--text-muted);letter-spacing:0.3px}
+        .footer-logos{display:flex;align-items:center;justify-content:center;gap:20px;flex-wrap:wrap}
+        .footer-logo-item{display:flex;align-items:center;gap:6px;text-decoration:none;color:var(--text-muted);transition:all 0.25s;opacity:0.6}
+        .footer-logo-item:hover{opacity:1;color:var(--text-secondary)}
+        .footer-logo-item img{height:18px;width:18px;border-radius:4px;object-fit:cover}
+        .footer-logo-item svg{height:16px;width:16px;flex-shrink:0}
+        .footer-divider{width:1px;height:14px;background:var(--border);opacity:0.5}
+        .footer-secured{font-size:9px;color:var(--text-muted);opacity:0.5;margin-top:6px;letter-spacing:0.5px}
+
+        /* Token modal */
+        .modal-overlay{display:none;position:fixed;inset:0;background:rgba(6,11,20,0.85);z-index:100;align-items:center;justify-content:center;backdrop-filter:blur(8px)}
+        .modal-overlay.visible{display:flex}
+        .modal{background:var(--bg-secondary);border:1px solid var(--border);border-radius:20px;padding:36px;max-width:380px;width:90%;animation:modalIn 0.4s cubic-bezier(0.22,1,0.36,1);box-shadow:0 24px 80px rgba(0,0,0,0.5),0 0 0 1px rgba(59,130,246,0.08)}
+        @keyframes modalIn{from{opacity:0;transform:scale(0.92) translateY(16px)}to{opacity:1;transform:scale(1) translateY(0)}}
+        .modal-logo{width:56px;height:56px;border-radius:14px;margin:0 auto 20px;overflow:hidden;box-shadow:0 4px 20px rgba(27,78,160,0.25)}
+        .modal-logo img{width:100%;height:100%;object-fit:cover}
+        .modal h3{font-size:18px;font-weight:600;margin-bottom:6px;text-align:center;color:var(--text-primary)}
+        .modal p{color:var(--text-secondary);font-size:13px;margin-bottom:20px;line-height:1.6;text-align:center}
+        #token-error{color:var(--error);font-size:12px;margin-bottom:12px;display:none;text-align:center}
+        #token-input{width:100%;padding:12px 16px;border-radius:12px;border:1px solid var(--border);background:var(--bg-input);color:var(--text-primary);font-family:'JetBrains Mono',monospace;font-size:13px;outline:none;margin-bottom:14px;transition:border-color 0.2s}
+        #token-input:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-glow)}
+        #token-submit{width:100%;padding:12px;border-radius:12px;border:none;background:linear-gradient(135deg,var(--accent),var(--accent-dim));color:white;font-family:'Outfit',sans-serif;font-size:14px;font-weight:600;cursor:pointer;transition:all 0.2s;letter-spacing:0.3px}
+        #token-submit:hover{box-shadow:0 4px 20px rgba(59,130,246,0.35);transform:translateY(-1px)}
+        #token-submit:active{transform:translateY(0)}
+
+        /* Responsive */
+        @media(max-width:640px){
+            .header{padding:12px 16px}
+            #chat-messages{padding:16px}
+            .input-area{padding:10px 16px 18px}
+            .message{max-width:90%}
+            .welcome-card{padding:40px 16px 32px}
+        }
+    </style>
+</head>
+<body>
+    <!-- Header -->
+    <header class="header">
+        <div class="header-left">
+            <img class="logo-img" src="crp-icon.png" alt="CRP">
+            <div class="header-title">
+                <h1>Nova &mdash; CRP AI Assistant</h1>
+                <div class="header-subtitle">Powered by OpenClaw Gateway &amp; Anthropic Claude</div>
+            </div>
+        </div>
+        <div class="header-right">
+            <div class="status-badge">
+                <span id="status-dot"></span>
+                <span id="status-text">Disconnected</span>
+            </div>
+            <button class="header-btn" id="theme-toggle" title="Toggle theme">☀️</button>
+            <button class="header-btn logout-btn" id="logout-button" title="Logout">⏻ <span>Logout</span></button>
+        </div>
+    </header>
+
+    <!-- Chat -->
+    <div class="chat-container">
+        <div id="chat-messages">
+            <!-- Welcome card -->
+            <div class="welcome-card" id="welcome-card">
+                <div class="welcome-logo"><img src="crp-icon.png" alt="CRP"></div>
+                <h2>Nova &mdash; CRP AI Assistant</h2>
+                <p>Your personal AI agent powered by Claude. Ask anything &mdash; from quick lookups and translations to technical consulting and research.</p>
+                <div class="welcome-chips">
+                    <span class="chip" data-message="What can you help me with?">What can you do?</span>
+                    <span class="chip" data-message="Give me a summary of today's tech news">Tech news</span>
+                    <span class="chip" data-message="Help me draft a professional email">Draft an email</span>
+                    <span class="chip" data-message="Translate the following text to Spanish">Translate</span>
+                </div>
+            </div>
+            <!-- Typing indicator -->
+            <div id="typing-indicator">
+                <span class="typing-dot"></span><span class="typing-dot"></span><span class="typing-dot"></span>
+            </div>
+        </div>
+
+        <!-- Image preview -->
+        <div id="preview-container">
+            <img id="image-preview" src="" alt="Preview">
+            <button id="clear-preview">✕</button>
+        </div>
+
+        <!-- Input area -->
+        <div class="input-area">
+            <div class="input-wrapper">
+                <button class="attach-btn" id="attach-button" title="Attach image">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 01-8.49-8.49l9.19-9.19a4 4 0 015.66 5.66l-9.2 9.19a2 2 0 01-2.83-2.83l8.49-8.48"/></svg>
+                </button>
+                <input type="file" id="file-input" accept="image/*" hidden>
+                <div class="input-box">
+                    <input type="text" id="message-input" placeholder="Type a message..." autocomplete="off" disabled>
+                </div>
+                <button id="send-button" disabled>
+                    <svg viewBox="0 0 24 24"><path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/></svg>
+                </button>
+            </div>
+            <div class="footer-note">
+                <div class="footer-logos">
+                    <a class="footer-logo-item" href="https://crp.gi" target="_blank">
+                        <img src="crp-icon.png" alt="CRP"><span>CRP</span>
+                    </a>
+                    <div class="footer-divider"></div>
+                    <a class="footer-logo-item" href="https://openclaw.ai" target="_blank">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M8 12c0-2.2 1.8-4 4-4s4 1.8 4 4"/><path d="M9.5 14.5L7 17"/><path d="M14.5 14.5L17 17"/><path d="M12 12v5"/></svg>
+                        <span>OpenClaw</span>
+                    </a>
+                    <div class="footer-divider"></div>
+                    <a class="footer-logo-item" href="https://anthropic.com" target="_blank">
+                        <svg viewBox="0 0 24 24" fill="currentColor"><path d="M13.827 3.52h3.603L24 20.48h-3.603l-6.57-16.96zm-7.258 0h3.767L16.906 20.48h-3.674l-1.503-4.076H5.806l-1.502 4.076H.73L6.57 3.52zm1.31 5.145L5.79 13.98H9.97L7.879 8.665z"/></svg>
+                        <span>Claude</span>
+                    </a>
+                </div>
+                <div class="footer-secured">🔒 End-to-end secured</div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Token Modal -->
+    <div class="modal-overlay" id="token-modal">
+        <div class="modal">
+            <div class="modal-logo"><img src="crp-icon.png" alt="CRP"></div>
+            <h3>Connect to Gateway</h3>
+            <p>Enter the gateway token to establish a secure connection to your AI agent.</p>
+            <div id="token-error"></div>
+            <input type="password" id="token-input" placeholder="Paste gateway token..." autocomplete="off">
+            <button id="token-submit">Connect</button>
+        </div>
+    </div>
+
+    <!-- Libraries -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/marked/12.0.1/marked.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+
+    <!-- App (ES Module) -->
+    <script type="module" src="app.js"></script>
+
+    <!-- Inline: quick chips + welcome card auto-hide + status text sync -->
+    <script>
+    document.querySelectorAll('.chip[data-message]').forEach(function(chip) {
+        chip.addEventListener('click', function() {
+            var msg = this.dataset.message;
+            var input = document.getElementById('message-input');
+            if (input && !input.disabled) {
+                input.value = msg;
+                input.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true}));
+            }
+        });
+    });
+    var welcomeCard = document.getElementById('welcome-card');
+    if (welcomeCard) {
+        new MutationObserver(function(m, obs) {
+            if (document.getElementById('chat-messages').querySelector('.message')) {
+                welcomeCard.style.display = 'none'; obs.disconnect();
+            }
+        }).observe(document.getElementById('chat-messages'), {childList: true});
+    }
+    var statusDot = document.getElementById('status-dot');
+    var statusText = document.getElementById('status-text');
+    if (statusDot && statusText) {
+        new MutationObserver(function() {
+            var cl = statusDot.className;
+            if (cl.includes('connected')) statusText.textContent = 'Connected';
+            else if (cl.includes('connecting')) statusText.textContent = 'Connecting...';
+            else if (cl.includes('error')) statusText.textContent = 'Error';
+            else statusText.textContent = 'Disconnected';
+        }).observe(statusDot, {attributes: true, attributeFilter: ['class']});
+    }
+    </script>
+</body>
+</html>

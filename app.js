@@ -7,8 +7,15 @@
  * @license MIT
  */
 
-import { getPublicKeyAsync, signAsync, utils as edUtils } from '../lib/noble-ed25519.js';
-import { GATEWAY_TOKEN, GATEWAY_WS_URL, SESSION_KEY, APP_VERSION } from './config.js';
+import { getPublicKeyAsync, signAsync, utils as edUtils } from './lib/noble-ed25519.js';
+import { GATEWAY_WS_URL, SESSION_KEY, APP_VERSION } from './config.js';
+
+// ---------------------------------------------------------------------------
+// Gateway token — set at runtime via modal or sessionStorage
+// ---------------------------------------------------------------------------
+
+/** @type {string} Gateway authentication token (entered by user) */
+let gatewayToken = sessionStorage.getItem('wc_gateway_token') || '';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -47,6 +54,17 @@ const pendingRequests = new Map();
 
 /** @type {Object|null} Cached keypair {privateKey, publicKey, deviceId} */
 let keypair = null;
+
+// ---------------------------------------------------------------------------
+// Streaming state
+// ---------------------------------------------------------------------------
+
+/**
+ * Tracks active streaming runs.
+ * Key: runId, Value: { bubble: HTMLElement, contentDiv: HTMLElement, text: string }
+ * @type {Map<string, {bubble: HTMLElement, contentDiv: HTMLElement, text: string}>}
+ */
+const activeStreams = new Map();
 
 // ---------------------------------------------------------------------------
 // Utility — hex / base64url conversion
@@ -98,7 +116,7 @@ function bufToBase64url(buf) {
  */
 async function deriveDeviceId(publicKeyBytes) {
   const hash = await crypto.subtle.digest('SHA-256', publicKeyBytes);
-  return bufToBase64url(new Uint8Array(hash));
+  return Array.from(new Uint8Array(hash)).map(b => b.toString(16).padStart(2, '0')).join('');
 }
 
 /**
@@ -163,19 +181,20 @@ function clearKeypair() {
  * @returns {Promise<string>} Base64url-encoded Ed25519 signature
  */
 async function buildDeviceSignature({ privateKey, publicKey, deviceId, nonce, signedAt }) {
-  const payload = JSON.stringify({
-    version: 3,
+  // v2 pipe-delimited payload (nonce appended for remote clients)
+  // format: v2|deviceId|clientId|clientMode|role|scopes|signedAtMs|token|nonce
+  const scopes = 'operator.read,operator.write';
+  const payload = [
+    'v2',
     deviceId,
-    publicKey: bufToBase64url(publicKey),
-    clientId: CLIENT_ID,
-    platform: 'web',
-    deviceFamily: 'browser',
-    role: 'operator',
-    scopes: ['operator.read', 'operator.write'],
-    token: GATEWAY_TOKEN,
-    nonce,
-    signedAt
-  });
+    CLIENT_ID,
+    'webchat',
+    'operator',
+    scopes,
+    String(signedAt),
+    gatewayToken,
+    nonce
+  ].join('|');
 
   const msgBytes = new TextEncoder().encode(payload);
   const sig = await signAsync(msgBytes, privateKey);
@@ -228,7 +247,7 @@ function sendRequest(method, params) {
  * @returns {Promise<Object>} Server response payload
  */
 async function sendChatMessage(message, attachment = null) {
-  const params = { sessionKey: SESSION_KEY, message };
+  const params = { sessionKey: SESSION_KEY, message, deliver: true, idempotencyKey: crypto.randomUUID() };
 
   if (attachment) {
     params.attachments = [{
@@ -262,16 +281,6 @@ async function loadChatHistory(limit = 50) {
  * @param {string} nonce - Challenge nonce from the server
  */
 async function handleChallenge(nonce) {
-  const kp = await getOrCreateKeypair();
-  const signedAt = Date.now();
-  const signature = await buildDeviceSignature({
-    privateKey: kp.privateKey,
-    publicKey: kp.publicKey,
-    deviceId: kp.deviceId,
-    nonce,
-    signedAt
-  });
-
   const connectParams = {
     type: 'req',
     id: crypto.randomUUID(),
@@ -283,23 +292,16 @@ async function handleChallenge(nonce) {
         id: CLIENT_ID,
         version: APP_VERSION,
         platform: 'web',
-        mode: 'operator'
+        mode: 'webchat'
       },
       role: 'operator',
       scopes: ['operator.read', 'operator.write'],
       caps: [],
       commands: [],
       permissions: {},
-      auth: { token: GATEWAY_TOKEN },
+      auth: { token: gatewayToken },
       locale: navigator.language || 'en-US',
-      userAgent: `openclaw-webchat-custom/${APP_VERSION}`,
-      device: {
-        id: kp.deviceId,
-        publicKey: bufToBase64url(kp.publicKey),
-        signature,
-        signedAt,
-        nonce
-      }
+      userAgent: `openclaw-webchat-custom/${APP_VERSION}`
     }
   };
 
@@ -321,6 +323,12 @@ async function handleChallenge(nonce) {
 async function handleConnectSuccess(payload) {
   reconnectAttempt = 0;
   updateConnectionStatus('connected');
+
+  // Hide token modal and enable chat input
+  hideTokenModal();
+  if (messageInput) messageInput.disabled = false;
+  if (sendButton) sendButton.disabled = false;
+  if (messageInput) messageInput.focus();
 
   // Persist device token for future reconnects
   if (payload?.auth?.deviceToken) {
@@ -346,6 +354,272 @@ async function handleConnectSuccess(payload) {
 function handleConnectError(err) {
   console.error('Connect failed:', err);
   updateConnectionStatus('error');
+
+  // Show error in modal — token was likely invalid
+  const msg = err?.message || err?.code || 'Authentication failed';
+  showTokenError(msg);
+  showTokenModal();
+
+  // Clear bad token so user must re-enter
+  gatewayToken = '';
+  sessionStorage.removeItem('wc_gateway_token');
+
+  // Close the failed connection
+  if (ws) {
+    intentionalClose = true;
+    ws.close(4008, 'connect failed');
+    ws = null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Chat event handler (streaming protocol)
+// ---------------------------------------------------------------------------
+
+/**
+ * Handle a "chat" event from the gateway.
+ *
+ * ChatEvent payload shape:
+ *   { runId, sessionKey, seq, state, message?, errorMessage?, usage?, stopReason? }
+ *
+ * States:
+ *   - "delta"   → streaming text chunk (accumulate and render live)
+ *   - "final"   → complete assistant message (render or finalize stream)
+ *   - "aborted" → run was cancelled
+ *   - "error"   → run failed
+ *
+ * @param {Object} payload - ChatEvent from the gateway
+ */
+function handleChatEvent(payload) {
+  const { runId, sessionKey, state, message, errorMessage } = payload;
+
+  // Session filter: only render events for OUR session.
+  // Gateway broadcasts to all clients (known issue #32579).
+  // Use includes() because gateway prefixes sessionKey as "agent:<agentId>:<key>".
+  if (sessionKey && !sessionKey.includes(SESSION_KEY)) {
+    return;
+  }
+
+  switch (state) {
+    case 'delta':
+      handleStreamDelta(runId, message);
+      break;
+
+    case 'final':
+      handleStreamFinal(runId, message);
+      break;
+
+    case 'aborted':
+      handleStreamAborted(runId);
+      break;
+
+    case 'error':
+      handleStreamError(runId, errorMessage);
+      break;
+
+    default:
+      console.debug('Unknown chat event state:', state, payload);
+  }
+}
+
+/**
+ * Handle a streaming delta — accumulate text and update the live bubble.
+ *
+ * @param {string} runId - Agent run identifier
+ * @param {*} message - Delta content from the gateway
+ */
+function handleStreamDelta(runId, message) {
+  if (!chatContainer) return;
+
+  // Extract delta text from the message payload
+  const deltaText = extractTextFromMessage(message);
+  if (!deltaText) return;
+
+  let stream = activeStreams.get(runId);
+
+  if (!stream) {
+    // First delta for this run — hide typing indicator and create streaming bubble
+    hideTypingIndicator();
+    // Create a new streaming bubble
+    const bubble = document.createElement('div');
+    bubble.className = 'message message-assistant streaming';
+    bubble.dataset.runId = runId;
+
+    const contentDiv = document.createElement('div');
+    contentDiv.className = 'message-content';
+    bubble.appendChild(contentDiv);
+
+    if (typingIndicator && typingIndicator.parentNode === chatContainer) {
+      chatContainer.insertBefore(bubble, typingIndicator);
+    } else {
+      chatContainer.appendChild(bubble);
+    }
+
+    stream = { bubble, contentDiv, text: '' };
+    activeStreams.set(runId, stream);
+  }
+
+  // Replace text — gateway sends full cumulative text in each delta, not incremental chunks
+  stream.text = deltaText;
+
+  // Render with markdown if available
+  if (typeof marked !== 'undefined') {
+    try {
+      stream.contentDiv.innerHTML = sanitizeHTML(marked.parse(stream.text));
+    } catch {
+      stream.contentDiv.textContent = stream.text;
+    }
+  } else {
+    stream.contentDiv.textContent = stream.text;
+  }
+
+  // Syntax highlighting for code blocks
+  if (typeof hljs !== 'undefined') {
+    stream.contentDiv.querySelectorAll('pre code').forEach(block => {
+      hljs.highlightElement(block);
+    });
+  }
+
+  scrollToBottom();
+}
+
+/**
+ * Handle a final chat event — finalize or render the complete message.
+ *
+ * @param {string} runId - Agent run identifier
+ * @param {*} message - Complete message from the gateway
+ */
+function handleStreamFinal(runId, message) {
+  hideTypingIndicator();
+
+  const stream = activeStreams.get(runId);
+
+  if (stream) {
+    // We already have a streaming bubble — finalize it
+    stream.bubble.classList.remove('streaming');
+
+    // If the final message has content, use it (it's the complete version)
+    const finalText = extractTextFromMessage(message);
+    if (finalText) {
+      stream.text = finalText;
+      if (typeof marked !== 'undefined') {
+        try {
+          stream.contentDiv.innerHTML = sanitizeHTML(marked.parse(finalText));
+        } catch {
+          stream.contentDiv.textContent = finalText;
+        }
+      } else {
+        stream.contentDiv.textContent = finalText;
+      }
+
+      if (typeof hljs !== 'undefined') {
+        stream.contentDiv.querySelectorAll('pre code').forEach(block => {
+          hljs.highlightElement(block);
+        });
+      }
+    }
+
+    // Add timestamp
+    const timeEl = document.createElement('span');
+    timeEl.className = 'message-time';
+    timeEl.textContent = new Date().toLocaleTimeString();
+    stream.bubble.appendChild(timeEl);
+
+    activeStreams.delete(runId);
+    scrollToBottom();
+  } else {
+    // No streaming bubble exists — render the final message directly
+    // (this can happen if deltas were empty or skipped)
+    if (message) {
+      renderMessage({
+        role: 'assistant',
+        content: extractTextFromMessage(message) || '',
+        timestamp: new Date().toISOString()
+      });
+    }
+  }
+}
+
+/**
+ * Handle an aborted run — remove the streaming bubble or show notice.
+ *
+ * @param {string} runId - Agent run identifier
+ */
+function handleStreamAborted(runId) {
+  hideTypingIndicator();
+  const stream = activeStreams.get(runId);
+  if (stream) {
+    stream.bubble.classList.remove('streaming');
+    stream.bubble.classList.add('message-aborted');
+    if (!stream.text) {
+      stream.contentDiv.textContent = '(response aborted)';
+    }
+    activeStreams.delete(runId);
+  }
+}
+
+/**
+ * Handle a chat error — show error in the stream bubble or as notification.
+ *
+ * @param {string} runId - Agent run identifier
+ * @param {string} [errorMessage] - Error description from the gateway
+ */
+function handleStreamError(runId, errorMessage) {
+  hideTypingIndicator();
+  const stream = activeStreams.get(runId);
+  if (stream) {
+    stream.bubble.classList.remove('streaming');
+    stream.bubble.classList.add('message-error');
+    if (!stream.text) {
+      stream.contentDiv.textContent = errorMessage || 'An error occurred';
+    }
+    activeStreams.delete(runId);
+  } else {
+    showNotification(errorMessage || 'Chat error occurred');
+  }
+}
+
+/**
+ * Extract plain text from various message payload formats.
+ * The gateway may send message as:
+ *   - A string
+ *   - An object with { content: string | Array<{type, text}> }
+ *   - An object with { text: string }
+ *   - An array of content blocks [{type: "text", text: "..."}]
+ *
+ * @param {*} message - Message payload in any supported format
+ * @returns {string} Extracted text content
+ */
+function extractTextFromMessage(message) {
+  if (!message) return '';
+
+  // String directly
+  if (typeof message === 'string') return message;
+
+  // Array of content blocks (Anthropic format)
+  if (Array.isArray(message)) {
+    return message
+      .filter(b => b && b.type === 'text')
+      .map(b => b.text || '')
+      .join('\n');
+  }
+
+  // Object with content field
+  if (message.content) {
+    if (typeof message.content === 'string') return message.content;
+    if (Array.isArray(message.content)) {
+      return message.content
+        .filter(b => b && b.type === 'text')
+        .map(b => b.text || '')
+        .join('\n');
+    }
+  }
+
+  // Object with text or body field
+  if (message.text) return message.text;
+  if (message.body) return message.body;
+
+  return '';
 }
 
 // ---------------------------------------------------------------------------
@@ -385,9 +659,14 @@ function handleMessage(event) {
       case 'connect.challenge':
         handleChallenge(msg.payload.nonce);
         break;
-      case 'chat.message':
-        renderMessage(msg.payload);
+
+      // *** FIX: Gateway emits "chat" not "chat.message" ***
+      // See: src/gateway/server-chat.ts — broadcast("chat", payload)
+      // Payload: ChatEvent { runId, sessionKey, seq, state, message, ... }
+      case 'chat':
+        handleChatEvent(msg.payload);
         break;
+
       case 'chat.typing':
         showTypingIndicator(msg.payload);
         break;
@@ -416,29 +695,38 @@ async function connect(attempt = 0) {
   reconnectAttempt = attempt;
   updateConnectionStatus('connecting');
 
-  try {
-    ws = new WebSocket(GATEWAY_WS_URL);
+  // Clear any leftover streaming state from previous connection
+  activeStreams.clear();
 
-    ws.onopen = () => {
+  try {
+    const thisWs = new WebSocket(GATEWAY_WS_URL);
+    ws = thisWs;
+
+    thisWs.onopen = () => {
       // Wait for connect.challenge from server — don't send anything yet
     };
 
-    ws.onclose = (e) => {
+    thisWs.onclose = (e) => {
+      // Only process if this is still the active connection
+      // (prevents stale onclose from clearing a new connection's state)
+      if (ws !== thisWs) return;
+
       updateConnectionStatus('disconnected');
       pendingRequests.forEach(({ reject }) => reject(new Error('Connection closed')));
       pendingRequests.clear();
+      activeStreams.clear();
 
-      if (!intentionalClose && e.code !== 1000) {
+      if (!intentionalClose && e.code !== 1000 && gatewayToken) {
         const delay = BACKOFF[Math.min(attempt, BACKOFF.length - 1)];
         setTimeout(() => connect(attempt + 1), delay);
       }
     };
 
-    ws.onerror = () => {
-      updateConnectionStatus('error');
+    thisWs.onerror = () => {
+      if (ws === thisWs) updateConnectionStatus('error');
     };
 
-    ws.onmessage = handleMessage;
+    thisWs.onmessage = handleMessage;
   } catch {
     const delay = BACKOFF[Math.min(attempt, BACKOFF.length - 1)];
     setTimeout(() => connect(attempt + 1), delay);
@@ -597,6 +885,12 @@ function sanitizeHTML(html) {
     }
   });
 
+  // Make all links open in new tab
+  div.querySelectorAll('a[href]').forEach(a => {
+    a.setAttribute('target', '_blank');
+    a.setAttribute('rel', 'noopener noreferrer');
+  });
+
   return div.innerHTML;
 }
 
@@ -611,31 +905,61 @@ function sanitizeHTML(html) {
  */
 function renderMessage(msg) {
   if (!chatContainer) return;
+  const wc = document.getElementById('welcome-card');
+  if (wc) wc.remove();
+
+  // Deduplicate: extract text for comparison
+  let newText;
+  if (Array.isArray(msg.content)) {
+    newText = msg.content.filter(b => b && b.type === 'text').map(b => b.text || '').join('\n').trim();
+  } else {
+    newText = (msg.content || msg.text || msg.body || '').toString().trim();
+  }
+
+  // Check last message of same role — if identical content, skip
+  const existingBubbles = chatContainer.querySelectorAll('.message-' + (msg.role || 'assistant'));
+  if (existingBubbles.length > 0) {
+    const lastBubble = existingBubbles[existingBubbles.length - 1];
+    const lastText = (lastBubble.querySelector('.message-content')?.textContent || '').trim();
+    if (lastText === newText && newText.length > 0) {
+      return; // duplicate, skip
+    }
+  }
 
   const bubble = document.createElement('div');
   bubble.className = `message message-${msg.role || 'assistant'}`;
 
   // Render content with markdown if marked.js is loaded
   let contentHtml;
-  if (typeof marked !== 'undefined' && msg.content) {
+  let msgText;
+  if (Array.isArray(msg.content)) {
+    msgText = msg.content.filter(b => b && b.type === 'text').map(b => b.text || '').join('\n') || '';
+  } else {
+    msgText = msg.content || msg.text || msg.body || '';
+  }
+  if (typeof marked !== 'undefined' && msgText) {
     try {
-      contentHtml = sanitizeHTML(marked.parse(msg.content));
+      contentHtml = sanitizeHTML(marked.parse(msgText));
     } catch {
-      contentHtml = escapeHtml(msg.content || '');
+      contentHtml = escapeHtml(msgText);
     }
   } else {
-    contentHtml = escapeHtml(msg.content || '');
+    contentHtml = escapeHtml(msgText);
   }
 
   const contentDiv = document.createElement('div');
   contentDiv.className = 'message-content';
-  contentDiv.innerHTML = contentHtml;
 
-  // Syntax highlighting
-  if (typeof hljs !== 'undefined') {
-    contentDiv.querySelectorAll('pre code').forEach(block => {
-      hljs.highlightElement(block);
-    });
+  // Only add text content if there's actual text
+  if (msgText) {
+    contentDiv.innerHTML = contentHtml;
+
+    // Syntax highlighting
+    if (typeof hljs !== 'undefined') {
+      contentDiv.querySelectorAll('pre code').forEach(block => {
+        hljs.highlightElement(block);
+      });
+    }
   }
 
   bubble.appendChild(contentDiv);
@@ -662,7 +986,12 @@ function renderMessage(msg) {
     });
   }
 
-  chatContainer.appendChild(bubble);
+  // Insert before typing indicator to keep it always at bottom (matches original webchat pattern)
+  if (typingIndicator && typingIndicator.parentNode === chatContainer) {
+    chatContainer.insertBefore(bubble, typingIndicator);
+  } else {
+    chatContainer.appendChild(bubble);
+  }
   hideTypingIndicator();
   scrollToBottom();
 }
@@ -675,7 +1004,22 @@ function renderMessage(msg) {
 function renderHistory(messages) {
   if (!chatContainer) return;
   chatContainer.innerHTML = '';
+  if (!messages || messages.length === 0) {
+    const wc = document.createElement('div');
+    wc.className = 'welcome-card';
+    wc.id = 'welcome-card';
+    wc.innerHTML = '<div class="welcome-logo"><h2>Nova \u2014 CRP AI Assistant</h2><p>How can I help you today?</p></div><div class="welcome-chips"><span class="chip" data-message="What can you help me with?">\ud83d\udca1 Capabilities</span><span class="chip" data-message="Give me a summary of today\'s tech news">\ud83d\udcf0 Today\'s News</span><span class="chip" data-message="Help me draft a professional email">\u2709\ufe0f Draft Email</span><span class="chip" data-message="Translate the following text to Spanish">\ud83c\udf10 Translate</span></div>';
+    chatContainer.appendChild(wc);
+    bindChipHandlers();
+  }
   messages.forEach(msg => renderMessage(msg));
+
+  // Typing indicator MUST be last child so it stays at bottom
+  const ti = document.createElement('div');
+  ti.id = 'typing-indicator';
+  ti.innerHTML = '<span class="typing-dot"></span><span class="typing-dot"></span><span class="typing-dot"></span>';
+  chatContainer.appendChild(ti);
+  typingIndicator = ti;
 }
 
 /**
@@ -841,9 +1185,13 @@ async function handleSend() {
     attachments: attachment ? [attachment] : undefined
   });
 
+  // Show typing indicator while waiting for response
+  showTypingIndicator();
+
   try {
     await sendChatMessage(message, attachment);
   } catch (err) {
+    hideTypingIndicator();
     showNotification('Failed to send message: ' + err.message);
   }
 }
@@ -853,8 +1201,24 @@ async function handleSend() {
 // ---------------------------------------------------------------------------
 
 /**
- * Initialize the application: bind DOM elements, attach event listeners, connect.
+ * Initialize the application: bind DOM elements, attach event listeners.
+ * Shows token modal if no saved token, otherwise connects automatically.
  */
+
+function bindChipHandlers() {
+  document.querySelectorAll('.chip').forEach(chip => {
+    chip.addEventListener('click', () => {
+      const msg = chip.dataset.message;
+      if (msg && messageInput) {
+        messageInput.value = msg;
+        handleSend();
+        const wc = document.getElementById('welcome-card');
+        if (wc) wc.remove();
+      }
+    });
+  });
+}
+
 function init() {
   // Resolve DOM references
   chatContainer = document.getElementById('chat-messages');
@@ -899,8 +1263,126 @@ function init() {
     clearBtn.addEventListener('click', clearAttachment);
   }
 
-  // Connect to gateway
+  // Token modal
+  const tokenModal = document.getElementById('token-modal');
+  const tokenInput = document.getElementById('token-input');
+  const tokenSubmit = document.getElementById('token-submit');
+  const tokenError = document.getElementById('token-error');
+  const logoutBtn = document.getElementById('logout-button');
+
+  if (tokenSubmit) {
+    tokenSubmit.addEventListener('click', handleTokenSubmit);
+  }
+  if (tokenInput) {
+    tokenInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') handleTokenSubmit();
+    });
+  }
+  if (logoutBtn) {
+    logoutBtn.addEventListener('click', handleLogout);
+  }
+
+  // Disable input until connected
+  if (messageInput) messageInput.disabled = true;
+  if (sendButton) sendButton.disabled = true;
+
+  // Check for saved token — auto-connect or show modal
+  if (gatewayToken) {
+    hideTokenModal();
+    connect();
+  } else {
+    showTokenModal();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Token modal handlers
+// ---------------------------------------------------------------------------
+
+/**
+ * Show the gateway token modal.
+ */
+function showTokenModal() {
+  const modal = document.getElementById('token-modal');
+  if (modal) {
+    modal.classList.add('visible');
+    const input = document.getElementById('token-input');
+    if (input) {
+      input.value = '';
+      input.focus();
+    }
+    hideTokenError();
+  }
+}
+
+/**
+ * Hide the gateway token modal.
+ */
+function hideTokenModal() {
+  const modal = document.getElementById('token-modal');
+  if (modal) modal.classList.remove('visible');
+}
+
+/**
+ * Show an error message in the token modal.
+ * @param {string} message - Error message to display
+ */
+function showTokenError(message) {
+  const el = document.getElementById('token-error');
+  if (el) {
+    el.textContent = message;
+    el.style.display = 'block';
+  }
+}
+
+/**
+ * Hide the token modal error message.
+ */
+function hideTokenError() {
+  const el = document.getElementById('token-error');
+  if (el) el.style.display = 'none';
+}
+
+/**
+ * Handle token modal submission: validate, store, and connect.
+ */
+function handleTokenSubmit() {
+  const input = document.getElementById('token-input');
+  if (!input) return;
+
+  const token = input.value.trim();
+  if (!token) {
+    showTokenError('Please enter a gateway token.');
+    return;
+  }
+
+  hideTokenError();
+  gatewayToken = token;
+  sessionStorage.setItem('wc_gateway_token', token);
   connect();
+}
+
+/**
+ * Disconnect and clear stored token — return to login modal.
+ */
+function handleLogout() {
+  gatewayToken = '';
+  sessionStorage.removeItem('wc_gateway_token');
+  clearKeypair();
+  disconnect();
+
+  // Clear chat
+  if (chatContainer) chatContainer.innerHTML = '';
+
+  // Show welcome card again
+  const welcome = document.getElementById('welcome-card');
+  if (welcome) welcome.style.display = '';
+
+  // Disable input
+  if (messageInput) messageInput.disabled = true;
+  if (sendButton) sendButton.disabled = true;
+
+  showTokenModal();
 }
 
 // Boot
